@@ -12391,3 +12391,111 @@ MGX_DEFINE_SPLITKV_Q4_META(mg_gqa_splitkv_q4_xmx_meta_d128, 256)
 MGX_DEFINE_SPLITKV_Q4_META(mg_gqa_splitkv_q4_xmx_r16_meta_d128, 512)
 
 #endif // !MG_DECODE128_ONLY
+
+#ifndef MG_DECODE128_ONLY
+// Double-buffered Wp_t16 M<=24 split-K=4 strided G + 2D block_write (mod256, 4.5 KiB SLM).
+// Grid: (ceil(N / 16), ceil(M / 24), 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_q4_t16_xmx_m24_sk4_i8_bf16(
+    const global char*  restrict A_i8,
+    const global half*  restrict A_sc,
+    const global float* restrict A_gsum_T,
+    const global uint*  restrict Wp_t16,
+    const global half*  restrict Wsc_T,
+    const global half*  restrict Woff_T,
+    global ushort*      restrict C,
+    const int M, const int K, const int N
+) {
+    local float s_acc[3][3][8][16];
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n0   = (int)get_group_id(0) * 16;
+    const int rm0  = (int)get_group_id(1) * 24;
+    if (rm0 >= M || n0 >= N) return;
+
+    const int col  = n0 + lane;
+    const int wcol = min(col, N - 1);
+    const int G    = K >> 8;
+    const global uint* wtile = Wp_t16 + (size_t)(n0 >> 4) * (size_t)(K >> 5) * 64ULL;
+    const bool has_m1 = (rm0 + 8  < M);
+    const bool has_m2 = (rm0 + 16 < M);
+    const float8 sa0 = mg_load_half8_bounded(A_sc + rm0, M - rm0);
+    const float8 sa1 = has_m1 ? mg_load_half8_bounded(A_sc + rm0 + 8, M - (rm0 + 8)) : (float8)(0.0f);
+    const float8 sa2 = has_m2 ? mg_load_half8_bounded(A_sc + rm0 + 16, M - (rm0 + 16)) : (float8)(0.0f);
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0;
+
+    if (sg < G) {
+        uint8 wq = intel_sub_group_block_read8(wtile + ((size_t)sg << 3) * 64ULL);
+        for (int g = sg; g < G; g += 4) {
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0;
+            const int kb0 = g << 3;
+            #pragma unroll 4
+            for (int s = 0; s < 4; ++s) {
+                const int k0 = (g << 8) + (s << 6);
+                const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                    (long)A_i8, K - 1, M - 1, K - 1, (int2)(k0 >> 1, rm0));
+                uint8 wq_next = wq;
+                if (s < 3) {
+                    wq_next = intel_sub_group_block_read8(wtile + (size_t)(kb0 + (s + 1) * 2) * 64ULL);
+                } else if (g + 4 < G) {
+                    wq_next = intel_sub_group_block_read8(wtile + (size_t)((g + 4) << 3) * 64ULL);
+                }
+                {
+                    const uint2 p0 = mg_q4_u32_to_i8x8(wq.s0), p1 = mg_q4_u32_to_i8x8(wq.s1), p2 = mg_q4_u32_to_i8x8(wq.s2), p3 = mg_q4_u32_to_i8x8(wq.s3);
+                    const int8 b0 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                    c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 0), b0, c0);
+                    if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 1), b0, c1);
+                    if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 2), b0, c2);
+                }
+                {
+                    const uint2 p0 = mg_q4_u32_to_i8x8(wq.s4), p1 = mg_q4_u32_to_i8x8(wq.s5), p2 = mg_q4_u32_to_i8x8(wq.s6), p3 = mg_q4_u32_to_i8x8(wq.s7);
+                    const int8 b1 = as_int8((uint8)(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y));
+                    c0 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 4), b1, c0);
+                    if (has_m1) c1 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 5), b1, c1);
+                    if (has_m2) c2 = intel_sub_group_i8_i8_matrix_mad_k32(MG_AROW(x, 6), b1, c2);
+                }
+                wq = wq_next;
+            }
+            const size_t gn    = (size_t)g * (size_t)N + (size_t)wcol;
+            const float sc_w   = (float)Wsc_T[gn];
+            const float sc_off = sc_w * (float)Woff_T[gn];
+            const global float* gsg = A_gsum_T + (size_t)g * (size_t)M + (size_t)rm0;
+            f0 = fma(convert_float8(c0) * sc_w, sa0, fma(mg_load_f8_bounded(gsg, M - rm0), (float8)(sc_off), f0));
+            if (has_m1) f1 = fma(convert_float8(c1) * sc_w, sa1, fma(mg_load_f8_bounded(gsg + 8, M - (rm0 + 8)), (float8)(sc_off), f1));
+            if (has_m2) f2 = fma(convert_float8(c2) * sc_w, sa2, fma(mg_load_f8_bounded(gsg + 16, M - (rm0 + 16)), (float8)(sc_off), f2));
+        }
+    }
+    if (sg > 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_acc[sg - 1][0][r][lane] = f0[r];
+            s_acc[sg - 1][1][r][lane] = f1[r];
+            s_acc[sg - 1][2][r][lane] = f2[r];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && col < N) {
+        if (rm0 + 24 <= M && n0 + 16 <= N && (N & 3) == 0) {
+            ushort ob0[8], ob1[8], ob2[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                ob0[r] = mg_f2bf(f0[r] + s_acc[0][0][r][lane] + s_acc[1][0][r][lane] + s_acc[2][0][r][lane]);
+                ob1[r] = mg_f2bf(f1[r] + s_acc[0][1][r][lane] + s_acc[1][1][r][lane] + s_acc[2][1][r][lane]);
+                ob2[r] = mg_f2bf(f2[r] + s_acc[0][2][r][lane] + s_acc[1][2][r][lane] + s_acc[2][2][r][lane]);
+            }
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0, rm0), ob0);
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0, rm0 + 8), ob1);
+            intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0, rm0 + 16), ob2);
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (rm0 + r < M)      C[(size_t)(rm0 + r)      * (size_t)N + (size_t)col] = mg_f2bf(f0[r] + s_acc[0][0][r][lane] + s_acc[1][0][r][lane] + s_acc[2][0][r][lane]);
+                if (rm0 + 8 + r < M)  C[(size_t)(rm0 + 8 + r)  * (size_t)N + (size_t)col] = mg_f2bf(f1[r] + s_acc[0][1][r][lane] + s_acc[1][1][r][lane] + s_acc[2][1][r][lane]);
+                if (rm0 + 16 + r < M) C[(size_t)(rm0 + 16 + r) * (size_t)N + (size_t)col] = mg_f2bf(f2[r] + s_acc[0][2][r][lane] + s_acc[1][2][r][lane] + s_acc[2][2][r][lane]);
+            }
+        }
+    }
+}
+
+#endif // !MG_DECODE128_ONLY

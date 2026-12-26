@@ -944,6 +944,7 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_t16_gemv_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_xmx_m8x2_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_xmx_m16_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q4_t16_xmx_m24_sk4_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_strip_dequant_i8 = nullptr;
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
@@ -1393,6 +1394,7 @@ struct MuseGlimmerModel::Impl {
         k_q4_t16_gemv_i8_bf16        = rt->try_get_kernel(mod128, "mg_q4_t16_gemv_i8_bf16");
         k_q4_t16_xmx_m8x2_i8_bf16    = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m8x2_i8_bf16");
         k_q4_t16_xmx_m16_i8_bf16     = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m16_i8_bf16");
+        k_q4_t16_xmx_m24_sk4_i8_bf16 = rt->try_get_kernel(mod256, "mg_q4_t16_xmx_m24_sk4_i8_bf16");
         k_q4_t16_strip_dequant_i8    = rt->try_get_kernel(mod128, "mg_q4_t16_strip_dequant_i8");
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
@@ -3438,7 +3440,8 @@ struct MuseGlimmerModel::Impl {
     //   M = 2..16-> mg_q4_xmx_m16_i8_bf16 (1-launch 128-GRF register-unpack XMX, 0 SLM, 0-ULP exact with M=1!)
     //   M > 16   -> 16 MiB L2-Strip exact QAT INT8 mg_dp_gemm_i8
     // Tiled weights (lin.q4_t16, single slot) take mg_q4_t16_gemv_i8_bf16 (M = 1), mg_q4_t16_xmx_m8x2_i8_bf16 (M <= 16),
-    // mg_q4_t16_xmx_m16_i8_bf16 (M <= xmx_m32_max) and the tiled strip dequant above that: same integer dots, same FP32 order, same output bits.
+    // mg_q4_t16_xmx_m24_sk4_i8_bf16 (M = 17..24, single-pass over weights unless XE_MG_XMX_SPLITK=0),
+    // mg_q4_t16_xmx_m16_i8_bf16 (M <= xmx_m32_max) and the tiled strip dequant above that.
     void launch_linear_bf16(const MuseLinear& lin, void* x, void* y, int M,
                             int layer_idx, const char* prof_name,
                             bool reuse_act_i8 = false, bool allow_xmx = true) {
@@ -3460,6 +3463,10 @@ struct MuseGlimmerModel::Impl {
                     }
                     if (M == 1 && K <= 32768) {
                         rt->launch(k_q4_t16_gemv_i8_bf16, ceil_div_u32(N, 16), 1, 1, 128, 1, 1,
+                                   d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
+                    } else if (M > 16 && M <= 24 && k_q4_t16_xmx_m24_sk4_i8_bf16 &&
+                               xmx_splitk_override != 0 && (K / 256) >= 4) {
+                        rt->launch(k_q4_t16_xmx_m24_sk4_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 24), 1, 64, 1, 1,
                                    d_xi8, d_xsc, d_xgsum, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                     } else if (M > 16) {
                         rt->launch(k_q4_t16_xmx_m16_i8_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 16), 1, 64, 1, 1,
