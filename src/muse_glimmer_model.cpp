@@ -945,6 +945,11 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_q4_t16_xmx_m8x2_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_xmx_m16_i8_bf16 = nullptr;
     ze_kernel_handle_t k_q4_t16_strip_dequant_i8 = nullptr;
+    ze_kernel_handle_t k_bf16_row_amax_f32 = nullptr;
+    ze_kernel_handle_t k_bf16_quant_t16_i8 = nullptr;
+    ze_kernel_handle_t k_q8_t16_gemv_sk4_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q8_t16_xmx_m16_sk8_i8_bf16 = nullptr;
+    ze_kernel_handle_t k_q8_t16_xmx_m128_msplit_i8_bf16 = nullptr;
     ze_kernel_handle_t k_silu_mul = nullptr;
     ze_kernel_handle_t k_silu_mul_split = nullptr;
     ze_kernel_handle_t k_silu_mul_split_quant_i8 = nullptr;
@@ -1394,6 +1399,11 @@ struct MuseGlimmerModel::Impl {
         k_q4_t16_xmx_m8x2_i8_bf16    = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m8x2_i8_bf16");
         k_q4_t16_xmx_m16_i8_bf16     = rt->try_get_kernel(mod128, "mg_q4_t16_xmx_m16_i8_bf16");
         k_q4_t16_strip_dequant_i8    = rt->try_get_kernel(mod128, "mg_q4_t16_strip_dequant_i8");
+        k_bf16_row_amax_f32          = rt->try_get_kernel(mod128, "mg_bf16_row_amax_f32");
+        k_bf16_quant_t16_i8          = rt->try_get_kernel(mod128, "mg_bf16_quant_t16_i8");
+        k_q8_t16_gemv_sk4_i8_bf16    = rt->try_get_kernel(mod128, "mg_q8_t16_gemv_sk4_i8_bf16");
+        k_q8_t16_xmx_m16_sk8_i8_bf16 = rt->try_get_kernel(mod128, "mg_q8_t16_xmx_m16_sk8_i8_bf16");
+        k_q8_t16_xmx_m128_msplit_i8_bf16 = rt->try_get_kernel(mod128, "mg_q8_t16_xmx_m128_msplit_i8_bf16");
         k_silu_mul                   = rt->get_kernel(mod128, "mg_silu_mul_bf16");
         k_silu_mul_split             = rt->get_kernel(mod128, "mg_silu_mul_split_bf16");
         k_silu_mul_split_quant_i8    = rt->get_kernel(mod128, "mg_silu_mul_split_quant_i8_bf16");
@@ -3514,6 +3524,21 @@ struct MuseGlimmerModel::Impl {
                     rt->launch(k_q4_gemm_xmx_bf16, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
                                x, lin.w_dev, lin.sc_dev, lin.off_dev, y, M, K, N);
                 }
+            } else if (lin.fmt == MuseQuantFormat::INT8_T16) {
+                if (!reuse_act_i8) {
+                    rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                               x, d_xi8, d_xsc, d_xgsum, M, K);
+                }
+                if (M == 1) {
+                    rt->launch(k_q8_t16_gemv_sk4_i8_bf16, ceil_div_u32(N, 16), 1, 1, 64, 1, 1,
+                               d_xi8, d_xsc, lin.w_dev, lin.sc_dev, y, K, N);
+                } else if (M <= 16) {
+                    rt->launch(k_q8_t16_xmx_m16_sk8_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 16), 1, 128, 1, 1,
+                               d_xi8, d_xsc, lin.w_dev, lin.sc_dev, y, M, K, N);
+                } else {
+                    rt->launch(k_q8_t16_xmx_m128_msplit_i8_bf16, ceil_div_u32(N, 16), ceil_div_u32(M, 128), 1, 64, 1, 1,
+                               d_xi8, d_xsc, lin.w_dev, lin.sc_dev, y, M, K, N);
+                }
             } else if (lin.fmt == MuseQuantFormat::NVFP4) {
                 const bool aligned_32 = (K % 32) == 0 && (N % 16) == 0;
                 const bool aligned_128 = (K % 128) == 0 && (N % 16) == 0;
@@ -4170,6 +4195,95 @@ struct MuseGlimmerModel::Impl {
         df.ring_cap = df.cfg.sliding_window + 32;
         df.layers.resize((size_t)df.cfg.num_hidden_layers);
 
+        const bool q8_t16_ok = k_bf16_row_amax_f32 && k_bf16_quant_t16_i8 &&
+                               k_q8_t16_gemv_sk4_i8_bf16 && k_q8_t16_xmx_m16_sk8_i8_bf16 &&
+                               k_q8_t16_xmx_m128_msplit_i8_bf16 &&
+                               !use_xmx_bf16 && !use_bf16_act &&
+                               (df.cfg.quant_format == MuseQuantFormat::BF16);
+        uint64_t q8_bf16_bytes = 0, q8_i8_bytes = 0;
+        int q8_count = 0;
+        double q8_ms = 0.0;
+        void* q8_stage = nullptr;
+        size_t q8_stage_bytes = 0;
+        struct Q8StageGuard {
+            L0Runtime* r; void** p; size_t* b;
+            ~Q8StageGuard() noexcept {
+                if (*p) {
+                    try { r->free_device(*p, *b); } catch (...) {}
+                    *p = nullptr; *b = 0;
+                }
+            }
+        } q8_stage_guard{rt, &q8_stage, &q8_stage_bytes};
+        auto load_df_q8_t16 = [&](const std::string& base, int full_n, int full_k) -> MuseLinear {
+            // mg_act_quant_i8 quantizes in 256-element groups, so require K % 256 == 0 and N % 16 == 0.
+            if (!q8_t16_ok || (full_k % 256) != 0 || (full_n % 16) != 0) {
+                return load_muse_linear(*rt, st, stream, base, df.cfg.quant_format,
+                                        full_n, full_k, 0, full_n, 0, full_k, weight_vram_bytes, df_ec);
+            }
+            const TensorView* tv_w = find_any_tensor(st, {base + ".weight"});
+            if (!tv_w) {
+                throw std::runtime_error("MuseDFlash: missing BF16 weight tensor for '" + base + "'");
+            }
+            const size_t expected_bytes = (size_t)full_n * (size_t)full_k * sizeof(uint16_t);
+            std::vector<uint16_t> w_bf16_tmp;
+            const uint16_t* w_ptr = nullptr;
+            if (!SafetensorsStore::is_virtual(*tv_w) && tv_w->data != nullptr &&
+                (reinterpret_cast<uintptr_t>(tv_w->data) % alignof(uint16_t)) == 0 &&
+                tv_w->dtype == "BF16" && tv_w->nbytes == expected_bytes) {
+                w_ptr = reinterpret_cast<const uint16_t*>(tv_w->data);
+            } else {
+                tensor_to_bf16_host(st, stream, *tv_w, w_bf16_tmp, 0, (size_t)full_n, (size_t)full_k);
+                w_ptr = w_bf16_tmp.data();
+            }
+            q8_bf16_bytes += (uint64_t)expected_bytes;
+            const auto qt0 = std::chrono::steady_clock::now();
+            MuseLinear lin;
+            lin.fmt = MuseQuantFormat::INT8_T16;
+            lin.K = full_k;
+            lin.N = full_n;
+            lin.w_bytes = (size_t)full_n * (size_t)full_k;
+            lin.sc_bytes = (size_t)full_n * sizeof(float);
+            lin.off_bytes = 0;
+            lin.weight_bytes = lin.w_bytes + lin.sc_bytes;
+            lin.w_dev = rt->alloc_device(lin.w_bytes);
+            lin.sc_dev = rt->alloc_device(lin.sc_bytes);
+            lin.off_dev = nullptr;
+            const size_t row_bf16_b = (size_t)full_k * sizeof(uint16_t);
+            const size_t tile_bf16_b = 16ULL * row_bf16_b;
+            const size_t cap = std::min<size_t>(expected_bytes, size_t(64) << 20);
+            const size_t need_stage = std::max(tile_bf16_b, (cap / tile_bf16_b) * tile_bf16_b);
+            if (need_stage > q8_stage_bytes) {
+                if (q8_stage) { rt->free_device(q8_stage, q8_stage_bytes); q8_stage = nullptr; q8_stage_bytes = 0; }
+                q8_stage = rt->alloc_device(need_stage);
+                q8_stage_bytes = need_stage;
+            }
+            const int tiles_per_chunk = std::max(1, (int)(q8_stage_bytes / tile_bf16_b));
+            const int total_tiles = full_n / 16;
+            const uint32_t gy_kb = (uint32_t)std::min(full_k / 32, 16);
+            for (int nt0 = 0; nt0 < total_tiles; nt0 += tiles_per_chunk) {
+                const int ntc = std::min(tiles_per_chunk, total_tiles - nt0);
+                const int n_begin = nt0 * 16;
+                const int n_cnt = ntc * 16;
+                const size_t chunk_b = (size_t)n_cnt * row_bf16_b;
+                {
+                    L0Runtime::DmaUnwindGuard guard(*rt);
+                    rt->h2d(q8_stage, w_ptr + (size_t)n_begin * (size_t)full_k, chunk_b);
+                    rt->sync();
+                }
+                rt->launch(k_bf16_row_amax_f32, (uint32_t)n_cnt, 1, 1, 256, 1, 1,
+                           q8_stage, lin.sc_dev, n_begin, n_cnt, full_k);
+                rt->barrier();
+                rt->launch(k_bf16_quant_t16_i8, ceil_div_u32(n_cnt, 64), gy_kb, 1, 64, 1, 1,
+                           q8_stage, lin.sc_dev, lin.w_dev, n_begin, n_cnt, full_k);
+                rt->sync();
+            }
+            q8_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - qt0).count();
+            weight_vram_bytes += lin.weight_bytes;
+            q8_i8_bytes += lin.weight_bytes;
+            ++q8_count;
+            return lin;
+        };
+
         for (int l = 0; l < df.cfg.num_hidden_layers; ++l) {
             auto& dl = df.layers[(size_t)l];
             const std::string lp = lpfx + std::to_string(l) + ".";
@@ -4190,15 +4304,13 @@ struct MuseGlimmerModel::Impl {
                 dl.attn_conv.present = true;
                 dl.attn_conv.base_kernel = upload_bf16_vec(*rt, st, stream, *tv_ab, 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D);
                 weight_vram_bytes += 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D * sizeof(uint16_t);
-                dl.attn_conv.kernel_proj = load_muse_linear(*rt, st, stream, lp + "attention_conv.kernel_projection",
-                                                            df.cfg.quant_format, conv_out, D, 0, conv_out, 0, D, weight_vram_bytes, df_ec);
+                dl.attn_conv.kernel_proj = load_df_q8_t16(lp + "attention_conv.kernel_projection", conv_out, D);
             }
             if (const TensorView* tv_mb = find_any_tensor(st, {lp + "mlp_conv.base_kernel"})) {
                 dl.mlp_conv.present = true;
                 dl.mlp_conv.base_kernel = upload_bf16_vec(*rt, st, stream, *tv_mb, 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D);
                 weight_vram_bytes += 2ULL * (size_t)df.cfg.conv_kernel_size * (size_t)D * sizeof(uint16_t);
-                dl.mlp_conv.kernel_proj = load_muse_linear(*rt, st, stream, lp + "mlp_conv.kernel_projection",
-                                                           df.cfg.quant_format, conv_out, D, 0, conv_out, 0, D, weight_vram_bytes, df_ec);
+                dl.mlp_conv.kernel_proj = load_df_q8_t16(lp + "mlp_conv.kernel_projection", conv_out, D);
             }
 
             if (st.has(lp + "self_attn.q_proj.weight") || st.has(lp + "self_attn.q_proj.weight_packed") ||
@@ -4240,8 +4352,14 @@ struct MuseGlimmerModel::Impl {
                                  st.has("model.candidate_selector.hidden_projection.qweight")
                                      ? "model.candidate_selector."
                                      : "candidate_selector.";
-        df.sel_hidden_proj = load_muse_linear(*rt, st, stream, spfx + "hidden_projection", df.cfg.quant_format,
-                                              df.cfg.selector_rank, D, 0, df.cfg.selector_rank, 0, D, weight_vram_bytes, df_ec);
+        df.sel_hidden_proj = load_df_q8_t16(spfx + "hidden_projection", df.cfg.selector_rank, D);
+        if (q8_count > 0) {
+            std::fprintf(stderr,
+                         "[MuseDFlash] INT8_T16: quantized %d drafter conv/sel matrices (%.1f MiB -> %.1f MiB, saved %.1f MiB, %.1f ms)\n",
+                         q8_count, (double)q8_bf16_bytes / (1024.0 * 1024.0),
+                         (double)q8_i8_bytes / (1024.0 * 1024.0),
+                         (double)(q8_bf16_bytes - q8_i8_bytes) / (1024.0 * 1024.0), q8_ms);
+        }
 
         // Keep predecessor/successor codebooks in host RAM (saves ~207 MiB VRAM; rank 0 only on TP=2).
         if (opt.tp_rank == 0) {

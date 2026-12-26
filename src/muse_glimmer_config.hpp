@@ -25,6 +25,7 @@ enum class MuseQuantFormat : uint8_t {
     FRACTIONAL_Q4 = 1,
     NVFP4 = 2,
     EXL3_MUL1 = 3,
+    INT8_T16 = 4, // load-time per-row symmetric int8 Wp_t16_i8 [N/16, K/32, 8, 16] uint32 + float Wsc[N]
 };
 
 inline const char* muse_quant_format_name(MuseQuantFormat fmt) noexcept {
@@ -33,6 +34,7 @@ inline const char* muse_quant_format_name(MuseQuantFormat fmt) noexcept {
         case MuseQuantFormat::FRACTIONAL_Q4: return "fractional_q4";
         case MuseQuantFormat::NVFP4:         return "NVFP4";
         case MuseQuantFormat::EXL3_MUL1:     return "EXL3-mul1";
+        case MuseQuantFormat::INT8_T16:      return "int8_t16";
     }
     return "unknown";
 }
